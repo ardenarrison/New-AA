@@ -1,6 +1,6 @@
-# New AA: FXAA, SMAA, TAA, DLAA and FSR anti-aliasing for Kitten Space Agency (StarMap)
+# New AA: FXAA, SMAA, TAA, DLAA, FSR and SSAA anti-aliasing for Kitten Space Agency (StarMap)
 
-Adds FXAA, SMAA 1x (High preset), TAA, DLAA and FSR Native AA to Settings > Display > Anti-Aliasing.
+Adds FXAA, SMAA 1x (High preset), TAA, DLAA, FSR Native AA, SSAA 2x and SSAA 4x to Settings > Display > Anti-Aliasing.
 Each runs after the game's tonemap composite, in place of its CMAA2 pass when selected.
 
 ## Install (Windows)
@@ -15,10 +15,11 @@ Download `newaa-1.2.0.zip` from the Releases page. It contains the built mod, so
        id = "newaa"
        enabled = true
 
-4. Start the game through `StarMap.exe`, then pick **DLAA**, **FSR Native AA**, **TAA**, **SMAA** or **FXAA** under Settings > Display > Anti-Aliasing.
+4. Start the game through `StarMap.exe`, then pick **DLAA**, **FSR Native AA**, **TAA**, **SMAA**, **FXAA**, **SSAA 2x** or **SSAA 4x** under
+   Settings > Display > Anti-Aliasing.
 
 DLAA needs an NVIDIA RTX GPU (RTX 20-series or newer) and a current driver. FSR Native AA works on NVIDIA, AMD and Intel GPUs that AMD's
-FSR runtime supports. TAA, SMAA and FXAA work on any GPU.
+FSR runtime supports. TAA, SMAA, FXAA and SSAA work on any GPU (SSAA needs a fast one).
 
 ## Install (Linux, experimental)
 
@@ -30,10 +31,10 @@ report what you find.
 2. Extract the `newaa` folder from the zip into `~/Documents/My Games/Kitten Space Agency/mods/`, so that `mods/newaa/mod.toml` exists.
    (The game uses your Documents folder as XDG names it, which can be translated, such as `~/Dokumente`.)
 3. Make sure `~/Documents/My Games/Kitten Space Agency/manifest.toml` contains the same `[[mods]]` entry as on Windows.
-4. Start the game through StarMap (Borea runs it with `dotnet StarMap.dll` on Linux), then pick **DLAA**, **TAA**, **SMAA** or **FXAA**
-   under Settings > Display > Anti-Aliasing.
+4. Start the game through StarMap (Borea runs it with `dotnet StarMap.dll` on Linux), then pick **DLAA**, **TAA**, **SMAA**, **FXAA**,
+   **SSAA 2x** or **SSAA 4x** under Settings > Display > Anti-Aliasing.
 
-TAA, SMAA and FXAA work on any GPU. DLAA needs an NVIDIA RTX GPU and NVIDIA's own driver, which provides NGX (`libnvidia-ngx.so.1`) and
+TAA, SMAA, FXAA and SSAA work on any GPU. DLAA needs an NVIDIA RTX GPU and NVIDIA's own driver, which provides NGX (`libnvidia-ngx.so.1`) and
 `nvidia-smi`. FSR Native AA is not offered on Linux, because AMD ships its FSR runtime for Windows only.
 
 If something does not work, please open an issue with your distribution, GPU, driver version and the newest game log from
@@ -63,7 +64,7 @@ runtime is downloaded by `setup.py` / `build.py` from AMD's repository at a fixe
 ## Layout
 
     mod.toml, NewAA.csproj, setup.py, build.py, deploy.py, newaa_common.py
-    Content/            NewAAAssets.xml, Shaders/ (FXAA, SMAA, DLAA and TAA shaders), Textures/ (SMAA lookup tables, KTX2)
+    Content/            NewAAAssets.xml, Shaders/ (FXAA, SMAA, DLAA, TAA and SSAA shaders), Textures/ (SMAA lookup tables, KTX2)
     Native/             C++ plugin for NVIDIA NGX (newaa_ngx.cpp, built into NewAANgx.dll and, for Linux, libNewAANgx.so),
                         make_linux_sysroot.sh (the Linux sysroot the Linux plugin is built against)
     ThirdParty/         AMD_FSR_SDK_LICENSE.txt (shipped with the FSR runtime)
@@ -82,6 +83,7 @@ runtime is downloaded by `setup.py` / `build.py` from AMD's repository at a fixe
       DlaaLines.cs          orbit-line overlay
       DlaaDeviceExtensions.cs, DlaaSupport.cs, DlaaNative.cs   Vulkan extensions, GPU check, native plugin imports
       TemporalAa.cs         which temporal method (DLAA, FSR or TAA) is selected and ready
+      SsaaRenderer.cs       SSAA menu entries, the supersampled render size (SsaaResolution), composite and resolve passes
       FsrRuntime.cs         FSR menu entry, runtime start-up, the upscaler context (FsrUpscaler)
       FsrNative.cs          bindings for AMD's FSR API (FsrNative, FsrApi)
       FsrDeviceFeatures.cs  Vulkan features and extensions FSR needs, added at device creation
@@ -91,7 +93,7 @@ runtime is downloaded by `setup.py` / `build.py` from AMD's repository at a fixe
 
 ## How it hooks in
 
-- `GameSettings.GetAvailableAntiAliasingMethods` (postfix) adds FXAA, SMAA, TAA, DLAA and FSR Native AA to the dropdown.
+- `GameSettings.GetAvailableAntiAliasingMethods` (postfix) adds FXAA, SMAA, TAA, DLAA, FSR Native AA, SSAA 2x and SSAA 4x to the dropdown.
 - `AntiAliasingNames.Register` adds the extra values and labels to the game's `EnumCollections.AntiAliasingMethods` tables, so the dropdown never draws a null label.
 - `Program.RenderAaPreparePasses` (prefix) runs the composite and the anti-aliasing passes.
 - `Program.RenderFinalComposite` (prefix) runs the final blend pass.
@@ -176,6 +178,32 @@ needs no runtime or SDK and works on any GPU.
 - Limits: geometry thinner than a pixel (distant antennas, thin struts) can look broken up or flicker, as with most TAA. The image is
   a little softer than DLAA or FSR Native AA.
 
+## SSAA
+
+SSAA (supersampling) renders the whole scene at a larger size than the window and filters it down. It smooths every kind of edge,
+including thin geometry, specular highlights and shader aliasing that the post-process and temporal methods miss, and has no
+ghosting or blur. The cost is that the GPU renders 2 or 4 times as many pixels, and the scene's render targets use that much more
+video memory.
+
+- The number is samples per pixel, as for MSAA: **SSAA 2x** renders at 1.41 times the window size per axis (twice the pixels),
+  **SSAA 4x** at twice the window size per axis (four times the pixels). A 1920 x 1080 window renders at 2715 x 1527 or 3840 x 2160.
+- It uses the game's own hi-res path, the one its supersampled screenshots use: `Renderer.ExtentOverride` sets the size every scene
+  target is built at, and a renderer rebuild applies it (`SsaaResolution`). The rebuild happens when SSAA is switched on or off and
+  when the window is resized. Windows, gauges, markers and mouse picking stay at the window size, because the game positions them from
+  the window and from `Camera.ScreenSize`, which it keeps at the window size for the main view.
+- Passes: the tonemap composite at the supersampled size, then `SsaaResolveFrag.frag` draws the final composite at the window size.
+  Each window pixel averages the supersampled pixels its area covers, weighted by how much of each lies inside (an exact box filter).
+  In SDR the scene is gamma encoded, so it is decoded to linear light before averaging and encoded again after. With HDR output the
+  composite writes linear light into a 16-bit float target and the resolve writes the game's HDR scene target.
+- UI pixel culling (skipping scene pixels under opaque UI windows) is off while SSAA runs. Its tile mask is the size of the window, so
+  on a supersampled scene it would cut holes in the wrong places. The game turns it off for hi-res screenshots for the same reason.
+- If the GPU's image size limit or its free video memory (checked as the game's screenshot does) does not allow SSAA 4x, SSAA 2x is
+  used; if neither fits, no anti-aliasing. If the rebuild at the larger size fails anyway, SSAA is off for the session and the game is
+  rebuilt at the window size. Each of these is logged with the prefix `[SSAA]`, as is every size change.
+- Only the main view is supersampled. The loading and start-up screens, and the game's own screenshots, run at their usual sizes.
+- Things drawn a fixed number of pixels wide in the scene, such as orbit lines, look thinner after the filter, because their width is
+  counted in supersampled pixels.
+
 ## License
 
 Copyright 2026 Arden Arrison. New AA's own code is licensed under the Apache License 2.0 (see `LICENSE` and `NOTICE`). Third-party code keeps its own terms: SMAA (MIT),
@@ -183,7 +211,8 @@ FXAA (public domain), NVIDIA's DLSS SDK (not included; NVIDIA's license) and AMD
 
 ## Notes
 
-- The settings file stores the new options as numbers (5 for FXAA, 6 for SMAA, 7 for TAA, 8 for DLAA, 9 for FSR Native AA), because the game's enum
+- The settings file stores the new options as numbers (5 for FXAA, 6 for SMAA, 7 for TAA, 8 for DLAA, 9 for FSR Native AA, 10 for SSAA 2x,
+  11 for SSAA 4x), because the game's enum
   has no names for them.
 - Switching between an MSAA option and FXAA or SMAA asks for a restart, because MSAA changes the render
   targets at startup.
@@ -191,4 +220,4 @@ FXAA (public domain), NVIDIA's DLSS SDK (not included; NVIDIA's license) and AMD
   screen, because the game culls clockwise triangles.
 - Missing shaders or textures are logged once with the prefix `[FXAA]` or `[SMAA]`, and the game falls back
   to no anti-aliasing.
-- Profiler GPU tags reuse the CMAA2 tags, so FXAA and SMAA time shows up under CMAA2.
+- Profiler GPU tags reuse the CMAA2 tags, so FXAA, SMAA and SSAA time shows up under CMAA2.

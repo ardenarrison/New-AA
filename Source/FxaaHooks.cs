@@ -128,15 +128,15 @@ internal static class FxaaState
 	}
 }
 
-// Adds FXAA, SMAA, TAA, DLAA and FSR Native AA to the list of options the Anti-Aliasing dropdown shows. FSR Native AA only where
-// AMD's FSR runtime exists (Windows).
+// Adds FXAA, SMAA, TAA, DLAA, FSR Native AA, SSAA 2x and SSAA 4x to the list of options the Anti-Aliasing dropdown shows. FSR Native
+// AA only where AMD's FSR runtime exists (Windows).
 [HarmonyPatch(typeof(GameSettings), nameof(GameSettings.GetAvailableAntiAliasingMethods))]
 internal static class AvailableAntiAliasingMethodsPatch
 {
 	private static void Postfix(ref ReadOnlySpan<GameSettings.AntiAliasing> __result)
 	{
 		List<GameSettings.AntiAliasing> methods = new List<GameSettings.AntiAliasing>(__result.ToArray());
-		foreach (GameSettings.AntiAliasing extra in new[] { FxaaAntiAliasing.Method, SmaaAntiAliasing.Method, TaaAntiAliasing.Method, DlaaAntiAliasing.Method, FsrAntiAliasing.Method })
+		foreach (GameSettings.AntiAliasing extra in new[] { FxaaAntiAliasing.Method, SmaaAntiAliasing.Method, TaaAntiAliasing.Method, DlaaAntiAliasing.Method, FsrAntiAliasing.Method, SsaaAntiAliasing.MethodX2, SsaaAntiAliasing.MethodX4 })
 		{
 			if (extra == FsrAntiAliasing.Method && !FsrAntiAliasing.RuntimeExistsForThisSystem)
 			{
@@ -167,7 +167,9 @@ internal static class AntiAliasingNames
 			(SmaaAntiAliasing.Method, SmaaAntiAliasing.Label),
 			(TaaAntiAliasing.Method, TaaAntiAliasing.Label),
 			(DlaaAntiAliasing.Method, DlaaAntiAliasing.Label),
-			(FsrAntiAliasing.Method, FsrAntiAliasing.Label)
+			(FsrAntiAliasing.Method, FsrAntiAliasing.Label),
+			(SsaaAntiAliasing.MethodX2, SsaaAntiAliasing.LabelX2),
+			(SsaaAntiAliasing.MethodX4, SsaaAntiAliasing.LabelX4)
 		})
 		{
 			int index = values.IndexOf(method);
@@ -187,12 +189,17 @@ internal static class AntiAliasingNames
 	}
 }
 
-// Replaces the CMAA2 prepare pass when FXAA, SMAA, TAA, DLAA or FSR is selected.
+// Replaces the CMAA2 prepare pass when FXAA, SMAA, TAA, DLAA, FSR or SSAA is selected.
 [HarmonyPatch(typeof(Program), "RenderAaPreparePasses")]
 internal static class RenderAaPreparePassesPatch
 {
-	private static bool Prefix(CommandBuffer commandBuffer, int shaderSlot, int frameIndex)
+	private static bool Prefix(CommandBuffer commandBuffer, int shaderSlot, int frameIndex, bool toSwapchain)
 	{
+		if (SsaaAntiAliasing.IsSelected)
+		{
+			DlaaLineDeferral.Flush(commandBuffer, shaderSlot, frameIndex);
+			return !SsaaState.TryPrepare(commandBuffer, shaderSlot, frameIndex, toSwapchain);
+		}
 		if (TemporalAa.IsSelected)
 		{
 			if (DlaaState.TryPrepare(commandBuffer, shaderSlot, frameIndex))
@@ -228,12 +235,22 @@ internal static class RenderAaPreparePassesPatch
 	}
 }
 
-// Replaces the final composite when FXAA, SMAA, TAA, DLAA or FSR is selected. Makes the same decision as the prepare pass.
+// Replaces the final composite when FXAA, SMAA, TAA, DLAA, FSR or SSAA is selected. Makes the same decision as the prepare pass.
 [HarmonyPatch(typeof(Program), "RenderFinalComposite")]
 internal static class RenderFinalCompositePatch
 {
-	private static bool Prefix(CommandBuffer commandBuffer, int shaderSlot, int frameIndex)
+	private static bool Prefix(CommandBuffer commandBuffer, int shaderSlot, int frameIndex, bool toSwapchain)
 	{
+		if (SsaaAntiAliasing.IsSelected && SsaaState.TryFinal(commandBuffer, shaderSlot, frameIndex))
+		{
+			return false;
+		}
+		// Whatever draws the final composite now, it must cover the window if the scene is still supersampled.
+		SsaaState.BeginOtherFinal(shaderSlot, toSwapchain);
+		if (SsaaAntiAliasing.IsSelected)
+		{
+			return true;
+		}
 		if (TemporalAa.IsSelected)
 		{
 			return !DlaaState.TryFinal(commandBuffer, shaderSlot, frameIndex);
@@ -255,6 +272,12 @@ internal static class RenderFinalCompositePatch
 		}
 		fxaa.RenderFinalBlit(commandBuffer, frameIndex);
 		return false;
+	}
+
+	// Runs whether or not the original ran, so the viewport size set by BeginOtherFinal is always put back.
+	private static void Postfix()
+	{
+		SsaaState.EndOtherFinal();
 	}
 }
 
