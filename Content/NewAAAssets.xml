@@ -21,6 +21,8 @@
   <Shader Id="DlaaLineFrag" Path="Shaders/DlaaLineFrag.frag" />
   <Shader Id="DlaaLineCombineFrag" Path="Shaders/DlaaLineCombineFrag.frag" />
 
+  <Shader Id="SsaaResolveFrag" Path="Shaders/SsaaResolveFrag.frag" />
+
   <Texture Id="SmaaAreaTex" Path="Textures/AreaTex.ktx2" />
   <Texture Id="SmaaSearchTex" Path="Textures/SearchTex.ktx2" />
 </Assets>

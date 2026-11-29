@@ -12,7 +12,7 @@ The scripts run on Windows. They build the Windows mod and, with `build.py --lin
 - **Kitten Space Agency**, installed (default `C:\Program Files\Kitten Space Agency\`)
 - **StarMap**, to play with the mod (not to build it): https://github.com/StarMapLoader/StarMap
 - An **NVIDIA RTX GPU (RTX 20-series or newer)** to run DLAA. FSR Native AA runs on NVIDIA, AMD and Intel GPUs that AMD's FSR
-  runtime supports. TAA, SMAA and FXAA work on any GPU.
+  runtime supports. TAA, SMAA, FXAA and SSAA work on any GPU.
 - Only to rebuild the native plugin (`build.py --native`): Visual Studio with the C++ workload, and the Vulkan SDK (headers only).
 - Only for the Linux build (`build.py --linux`): LLVM with `clang++` and `ld.lld` (https://github.com/llvm/llvm-project/releases),
   the Vulkan SDK headers, and a Linux sysroot that `Native\make_linux_sysroot.sh` makes (once, in WSL or on Ubuntu or Debian):
@@ -32,7 +32,7 @@ The scripts run on Windows. They build the Windows mod and, with `build.py --lin
       DLSS_SDK\lib\Linux_x86_64\libnvsdk_ngx.a            static library (to rebuild libNewAANgx.so)
       DLSS_SDK\lib\Linux_x86_64\rel\libnvidia-ngx-dlss.so.<version>    the DLSS runtime, copied into the Linux mod
 
-  Use the same SDK version for both (New AA uses 310.9.1). FSR, TAA, SMAA and FXAA do not need the SDK.
+  Use the same SDK version for both (New AA uses 310.9.1). FSR, TAA, SMAA, FXAA and SSAA do not need the SDK.
 
 - **AMD's FSR runtime**, for FSR Native AA: `setup.py` (after asking) and `build.py` download AMD's two signed Vulkan DLLs into
   `FSR_SDK\` from the FSR SDK repository at tag `v2.4.0`, and check each against a pinned SHA-256 hash in `newaa_common.py`:
