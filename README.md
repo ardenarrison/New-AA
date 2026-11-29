@@ -5,7 +5,7 @@ Each runs after the game's tonemap composite, in place of its CMAA2 pass when se
 
 ## Install (Windows)
 
-Download `newaa-1.2.0.zip` from the Releases page. It contains the built mod, so nothing needs to be compiled.
+Download `newaa-1.3.0.zip` from the Releases page. It contains the built mod, so nothing needs to be compiled.
 
 1. Close the game and StarMap.
 2. Extract the `newaa` folder from the zip into `Documents\My Games\Kitten Space Agency\mods\`, so that `mods\newaa\mod.toml` exists.
@@ -24,7 +24,7 @@ FSR runtime supports. TAA, SMAA, FXAA and SSAA work on any GPU (SSAA needs a fas
 ## Install (Linux, experimental)
 
 For the game's native Linux build. If you play the Windows build of the game through Proton or Wine, use the Windows zip instead.
-Download `newaa-1.2.0-linux-x64-experimental.zip` from the Releases page. It has not been tested in the game on Linux yet, so please
+Download `newaa-1.3.0-linux.zip` from the Releases page. It has not been tested in the game on Linux yet, so please
 report what you find.
 
 1. Close the game.
