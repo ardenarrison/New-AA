@@ -360,9 +360,11 @@ public sealed class DlaaRenderer : IDisposable
 
 		if (_isMain && DlaaStarPipeline.EnsureBuilt(renderer, offscreenDepth.Format))
 		{
+			// The distant-body dots go into the same overlay. Without their pipeline they simply stay in the scene.
+			DlaaCelestialPipeline.EnsureBuilt(renderer, offscreenDepth.Format);
 			try
 			{
-				_stars = new DlaaStarOverlay(renderer, name, frameCount, Extent, offscreenTarget.ColorImage.ImageView, _sceneLdrTarget.ColorImage.ImageView, _starDelta, compositeShaders, compositeRange, pointSampler);
+				_stars = new DlaaStarOverlay(renderer, name, frameCount, Extent, offscreenTarget.ColorImage.ImageView, _starDelta, compositeShaders, compositeRange, pointSampler);
 			}
 			catch (Exception ex)
 			{

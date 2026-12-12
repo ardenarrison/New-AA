@@ -16,6 +16,7 @@ layout(push_constant) uniform StarPush
     mat4 viewProjection;  // unjittered
     vec4 observer;        // xyz: observer offset from Sol in parsecs, w: distance brightness exponent
     vec4 screen;          // x = width, y = height, z = aspect ratio
+    vec4 sampleOffset;    // xy: sub-pixel offset of this pass in pixels (the overlay draws the stars several times and averages)
 } pc;
 
 const float SkyDistance = 19.5;
@@ -46,6 +47,7 @@ void main()
 
     vec4 centre = pc.viewProjection * vec4(seen / max(distanceFraction, ArrivedFraction) * SkyDistance, 1.0);
     gl_Position = centre + vec4(corner.x, corner.y * pc.screen.z, 1.0, 0.0);
+    gl_Position.xy += pc.sampleOffset.xy * 2.0 / pc.screen.xy * gl_Position.w;
     gl_Position.z = 0.0; // the far plane (reverse-Z): only sky pixels pass the depth test
     outColor = packedColor.rgb;
 

@@ -28,6 +28,9 @@ internal struct DlaaStarPush
 
 	// x = width, y = height, z = aspect ratio
 	public float4 Screen;
+
+	// xy = sub-pixel offset of this draw, in pixels
+	public float4 SampleOffset;
 }
 
 // The pipeline that draws the game's sky stars after DLAA, FSR or TAA: New AA's vertex shader (unjittered) with the game's own star
@@ -45,7 +48,7 @@ internal static class DlaaStarPipeline
 
 	private static bool _failed;
 
-	// Additive, like the game's star pipeline.
+	// Additive, like the game's star pipeline. No alpha: the target's alpha holds the distant-body dots' coverage.
 	private static readonly PtrOwner<VkPipelineColorBlendAttachmentState> BlendAttachment = new PtrOwner<VkPipelineColorBlendAttachmentState>(new VkPipelineColorBlendAttachmentState
 	{
 		BlendEnable = true,
@@ -55,7 +58,7 @@ internal static class DlaaStarPipeline
 		SrcAlphaBlendFactor = VkBlendFactor.One,
 		DstAlphaBlendFactor = VkBlendFactor.One,
 		AlphaBlendOp = VkBlendOp.Add,
-		ColorWriteMask = (VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit | VkColorComponentFlags.ABit)
+		ColorWriteMask = (VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit)
 	});
 
 	private static readonly PtrOwner<VkPipelineColorBlendStateCreateInfo> BlendState = new PtrOwner<VkPipelineColorBlendStateCreateInfo>(new VkPipelineColorBlendStateCreateInfo
@@ -184,6 +187,205 @@ internal static class DlaaStarPipeline
 	}
 }
 
+// The pipeline that draws the game's distant-body dots (other stars, planets, moons and far vehicles, StaticCelestialDistanceRendering)
+// after DLAA, FSR or TAA: New AA's vertex shader (unjittered) with the game's own fragment shader. Into the same target as the stars.
+internal static class DlaaCelestialPipeline
+{
+	private static VkPipelineLayout _layout;
+
+	private static VkPipeline _pipeline;
+
+	private static bool _built;
+
+	private static bool _failed;
+
+	// The game alpha-blends the dots over the scene. Several offset draws are averaged here, so the target accumulates the
+	// premultiplied colour and the alpha, and DlaaStarAddFrag blends the average over the scene.
+	private static readonly PtrOwner<VkPipelineColorBlendAttachmentState> BlendAttachment = new PtrOwner<VkPipelineColorBlendAttachmentState>(new VkPipelineColorBlendAttachmentState
+	{
+		BlendEnable = true,
+		SrcColorBlendFactor = VkBlendFactor.SrcAlpha,
+		DstColorBlendFactor = VkBlendFactor.One,
+		ColorBlendOp = VkBlendOp.Add,
+		SrcAlphaBlendFactor = VkBlendFactor.One,
+		DstAlphaBlendFactor = VkBlendFactor.One,
+		AlphaBlendOp = VkBlendOp.Add,
+		ColorWriteMask = (VkColorComponentFlags.RBit | VkColorComponentFlags.GBit | VkColorComponentFlags.BBit | VkColorComponentFlags.ABit)
+	});
+
+	private static readonly PtrOwner<VkPipelineColorBlendStateCreateInfo> BlendState = new PtrOwner<VkPipelineColorBlendStateCreateInfo>(new VkPipelineColorBlendStateCreateInfo
+	{
+		AttachmentCount = 1,
+		Attachments = BlendAttachment
+	});
+
+	public static bool Ready => _built;
+
+	public static VkPipelineLayout Layout => _layout;
+
+	public static VkPipeline Pipeline => _pipeline;
+
+	public static bool EnsureBuilt(Renderer renderer, VkFormat depthFormat)
+	{
+		if (_built)
+		{
+			return true;
+		}
+		if (_failed)
+		{
+			return false;
+		}
+		try
+		{
+			if (!DlaaCelestialSource.Available)
+			{
+				throw new InvalidOperationException("the game's distant-body renderer was not found");
+			}
+			Build(renderer, depthFormat);
+			_built = true;
+		}
+		catch (Exception ex)
+		{
+			_failed = true;
+			DefaultCategory.Log.Info("[DLAA/FSR/TAA] Distant-body overlay unavailable, they stay in the scene: " + ex.Message, "EnsureBuilt", "NewAA", 0);
+		}
+		return _built;
+	}
+
+	private unsafe static void Build(Renderer renderer, VkFormat depthFormat)
+	{
+		ShaderReference vertex = ModLibrary.Get<ShaderReference>("DlaaCelestialVert");
+		ShaderReference fragment = ModLibrary.Get<ShaderReference>("StaticCelestialDistanceFrag");
+
+		// Set 0 is the game's global set, set 1 the game's instance storage buffer. Same push range as the stars.
+		VkPushConstantRange range = new VkPushConstantRange
+		{
+			StageFlags = VkShaderStageFlags.VertexBit,
+			Offset = ByteSize.Zero,
+			Size = ByteSize.Of<DlaaStarPush>()
+		};
+		Span<VkDescriptorSetLayout> setLayouts = stackalloc VkDescriptorSetLayout[2]
+		{
+			GlobalShaderBindings.DescriptorSetLayout,
+			StaticCelestialDistanceRendering.DescriptorSetLayout
+		};
+		_layout = renderer.Device.CreatePipelineLayout(setLayouts, new ReadOnlySpan<VkPushConstantRange>(in range), null);
+
+		ReadOnlySpan<byte> entry = "main"u8;
+		Span<VkPipelineShaderStageCreateInfo> stages = stackalloc VkPipelineShaderStageCreateInfo[2]
+		{
+			new VkPipelineShaderStageCreateInfo
+			{
+				Name = entry.AsPointer(),
+				Module = vertex.Shader.Value,
+				Stage = vertex.Stage
+			},
+			new VkPipelineShaderStageCreateInfo
+			{
+				Name = entry.AsPointer(),
+				Module = fragment.Shader.Value,
+				Stage = fragment.Stage
+			}
+		};
+
+		using VertexInput vertexInput = new VertexInput(0, 0);
+		Span<VkPipelineInputAssemblyStateCreateInfo> assembly = stackalloc VkPipelineInputAssemblyStateCreateInfo[1]
+		{
+			new VkPipelineInputAssemblyStateCreateInfo
+			{
+				Topology = VkPrimitiveTopology.TriangleFan
+			}
+		};
+		Span<VkPipelineMultisampleStateCreateInfo> multisample = stackalloc VkPipelineMultisampleStateCreateInfo[1]
+		{
+			new VkPipelineMultisampleStateCreateInfo
+			{
+				RasterizationSamples = VkSampleCountFlags._1Bit
+			}
+		};
+		Span<VkPipelineRasterizationStateCreateInfo> rasterization = stackalloc VkPipelineRasterizationStateCreateInfo[1]
+		{
+			new VkPipelineRasterizationStateCreateInfo
+			{
+				CullMode = VkCullModeFlags.None,
+				FrontFace = VkFrontFace.Clockwise,
+				PolygonMode = VkPolygonMode.Fill,
+				LineWidth = 1f
+			}
+		};
+		Span<VkFormat> colorFormats = stackalloc VkFormat[1] { DlaaStarPipeline.ColorFormat };
+		VkPipelineRenderingCreateInfo rendering = new VkPipelineRenderingCreateInfo();
+		rendering.ColorAttachmentCount = 1;
+		rendering.ColorAttachmentFormats = colorFormats.AsPointer();
+		rendering.DepthAttachmentFormat = depthFormat;
+		rendering.StencilAttachmentFormat = VkFormat.Undefined;
+		rendering.ViewMask = 0;
+		Span<VkPipelineRenderingCreateInfo> renderingSpan = stackalloc VkPipelineRenderingCreateInfo[1] { rendering };
+
+		// Depth tested against the scene (the fragment shader writes the body's depth at its bright centre), never written: the
+		// scene's depth has already been used.
+		VkGraphicsPipelineCreateInfo info = new VkGraphicsPipelineCreateInfo();
+		info.Layout = _layout;
+		info.StageCount = 2;
+		info.Stages = stages.AsPointer();
+		info.ColorBlendState = BlendState;
+		info.DynamicState = renderer.DynamicStateInfo;
+		info.DepthStencilState = RenderingPresets.ReverseZDepthStencil.DepthTestNoWrite;
+		info.InputAssemblyState = assembly.AsPointer();
+		info.MultisampleState = multisample.AsPointer();
+		info.RasterizationState = rasterization.AsPointer();
+		info.VertexInputState = vertexInput;
+		info.ViewportState = renderer.ViewportState;
+		info.Next = renderingSpan.AsPointer();
+		_pipeline = renderer.Device.CreateGraphicsPipeline(PipelineCaches.Shared, info, null);
+	}
+}
+
+// The game's per-viewport distant-body instances (StaticCelestialDistanceRendering's private ViewportData), read by reflection.
+internal static class DlaaCelestialSource
+{
+	private static readonly Type? ViewportDataType = AccessTools.Inner(typeof(StaticCelestialDistanceRendering), "ViewportData");
+
+	private static readonly System.Reflection.FieldInfo? LookupField = AccessTools.Field(typeof(StaticCelestialDistanceRendering), "ViewportDataLookup");
+
+	private static readonly System.Reflection.FieldInfo? InstancesField = ViewportDataType == null ? null : AccessTools.Field(ViewportDataType, "InstancesDevice");
+
+	private static readonly System.Reflection.FieldInfo? SetsField = ViewportDataType == null ? null : AccessTools.Field(ViewportDataType, "DescriptorSets");
+
+	private static System.Reflection.PropertyInfo? _countProperty;
+
+	public static bool Available => LookupField != null && InstancesField != null && SetsField != null;
+
+	public static bool TryGet(IViewport viewport, int frameIndex, out VkDescriptorSet set, out int count)
+	{
+		set = default;
+		count = 0;
+		if (!Available || LookupField!.GetValue(null) is not System.Collections.IDictionary lookup)
+		{
+			return false;
+		}
+		object? data = lookup.Contains(viewport) ? lookup[viewport] : null;
+		if (data == null || InstancesField!.GetValue(data) is not Array instances || SetsField!.GetValue(data) is not VkDescriptorSet[] sets
+			|| (uint)frameIndex >= (uint)instances.Length || frameIndex >= sets.Length)
+		{
+			return false;
+		}
+		object? vector = instances.GetValue(frameIndex);
+		if (vector == null)
+		{
+			return false;
+		}
+		_countProperty ??= AccessTools.Property(vector.GetType(), "ElementCount");
+		if (_countProperty == null)
+		{
+			return false;
+		}
+		count = Convert.ToInt32(_countProperty.GetValue(vector));
+		set = sets[frameIndex];
+		return count > 0;
+	}
+}
+
 // The game's star renderer and its instance buffer, which New AA draws from.
 internal static class DlaaStarSource
 {
@@ -231,7 +433,7 @@ internal static class DlaaStarSource
 //
 //   stars target    the stars in HDR, tested against the scene's depth so planets and vehicles still cover them
 //   add + tonemap   scene + stars, through the game's own composite pass (DlaaStarAddFrag.frag)
-//   delta           tonemapped (scene + stars) - tonemapped scene (DlaaStarDeltaFrag.frag), added by the final pass
+//   delta           tonemapped (scene + stars) - tonemapped scene, both in 16-bit float (DlaaStarDeltaFrag.frag), added by the final pass
 //
 // Going through the tonemap with the scene keeps the game's look: a bright sky still hides the stars. The atmosphere, clouds and
 // rings are not applied to these stars (the game blends them over the scene in compute passes that leave no transmittance behind).
@@ -243,20 +445,39 @@ public sealed class DlaaStarOverlay : IDisposable
 
 	private readonly RenderTarget _sumLdrTarget;
 
+	private readonly RenderTarget _sceneTonemappedTarget;
+
 	private readonly ScreenspaceRenderer _add;
 
 	private readonly ScreenspaceRenderer _tonemap;
+
+	private readonly ScreenspaceRenderer _tonemapScene;
 
 	private readonly ScreenspaceRenderer _delta;
 
 	private readonly VkExtent2D _extent;
 
-	internal DlaaStarOverlay(Renderer renderer, string name, int frameCount, VkExtent2D extent, VkImageView sceneHdrView, VkImageView sceneLdrView, RenderTarget deltaTarget, ShaderReference[] compositeShaders, VkPushConstantRange compositeRange, VkSampler pointSampler)
+	// The stars are drawn once per offset and averaged (DlaaStarAddFrag divides by the count, keep them in step). Drawn after
+	// anti-aliasing, a faint star is a sprite about a pixel wide whose brightness peaks at its centre, so a single draw sampled only
+	// at pixel centres made it jump in brightness or vanish as the camera drifted it across pixels. 8 offsets still left a little
+	// flicker, so this is the standard 16x MSAA pattern, in pixels.
+	private static readonly float2[] SampleOffsets =
+	{
+		new float2(1f / 16f, 1f / 16f), new float2(-1f / 16f, -3f / 16f), new float2(-3f / 16f, 2f / 16f), new float2(4f / 16f, -1f / 16f),
+		new float2(-5f / 16f, -2f / 16f), new float2(2f / 16f, 5f / 16f), new float2(5f / 16f, 3f / 16f), new float2(3f / 16f, -5f / 16f),
+		new float2(-2f / 16f, 6f / 16f), new float2(0f / 16f, -7f / 16f), new float2(-4f / 16f, -6f / 16f), new float2(-6f / 16f, 4f / 16f),
+		new float2(-8f / 16f, 0f / 16f), new float2(7f / 16f, -4f / 16f), new float2(6f / 16f, 7f / 16f), new float2(-7f / 16f, -8f / 16f)
+	};
+
+	internal DlaaStarOverlay(Renderer renderer, string name, int frameCount, VkExtent2D extent, VkImageView sceneHdrView, RenderTarget deltaTarget, ShaderReference[] compositeShaders, VkPushConstantRange compositeRange, VkSampler pointSampler)
 	{
 		_extent = extent;
 		_starTarget = AaPasses.CreateTarget(renderer, name + " Stars", extent, DlaaStarPipeline.ColorFormat);
 		_sumTarget = AaPasses.CreateTarget(renderer, name + " Scene With Stars", extent, DlaaStarPipeline.ColorFormat);
-		_sumLdrTarget = AaPasses.CreateTarget(renderer, name + " Scene With Stars LDR", extent, VkFormat.R8G8B8A8UNorm);
+		// Both tonemapped images are 16-bit float, not 8-bit like the LDR scene: a faint star adds only a level or two, and the
+		// difference of two rounded 8-bit images flipped by a level from frame to frame as the jittered sky behind it changed.
+		_sumLdrTarget = AaPasses.CreateTarget(renderer, name + " Scene With Stars Tonemapped", extent, DlaaStarPipeline.ColorFormat);
+		_sceneTonemappedTarget = AaPasses.CreateTarget(renderer, name + " Scene Tonemapped", extent, DlaaStarPipeline.ColorFormat);
 
 		ShaderReference vertex = ModLibrary.Get<ShaderReference>("TaaVert");
 		_add = AaPasses.CreatePass(renderer, _sumTarget, new[] { vertex, ModLibrary.Get<ShaderReference>("DlaaStarAddFrag") }, 2, frameCount, pointSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
@@ -268,9 +489,13 @@ public sealed class DlaaStarOverlay : IDisposable
 		_tonemap.AddImage(_sumTarget.ColorImage!.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		_tonemap.Build();
 
+		_tonemapScene = AaPasses.CreatePass(renderer, _sceneTonemappedTarget, compositeShaders, 1, frameCount, pointSampler, compositeRange, false);
+		_tonemapScene.AddImage(sceneHdrView, VkImageLayout.ShaderReadOnlyOptimal);
+		_tonemapScene.Build();
+
 		_delta = AaPasses.CreatePass(renderer, deltaTarget, new[] { vertex, ModLibrary.Get<ShaderReference>("DlaaStarDeltaFrag") }, 2, frameCount, pointSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		_delta.AddImage(_sumLdrTarget.ColorImage!.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
-		_delta.AddImage(sceneLdrView, VkImageLayout.ShaderReadOnlyOptimal);
+		_delta.AddImage(_sceneTonemappedTarget.ColorImage!.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		_delta.Build();
 	}
 
@@ -278,7 +503,16 @@ public sealed class DlaaStarOverlay : IDisposable
 	// is nothing to draw. The scene colour and the LDR scene must be readable, as they are after the prepare passes.
 	internal unsafe bool Draw(CommandBuffer commandBuffer, IViewport viewport, int frameIndex, in CompositeData compositeData, RenderTarget deltaTarget)
 	{
-		if (!DlaaStarSource.TryGet(out VkBuffer instances, out int count, out float exponent))
+		int slot = viewport.ShaderSlot;
+		VkBuffer instances = default;
+		int count = 0;
+		float exponent = 0f;
+		VkDescriptorSet bodiesSet = default;
+		int bodiesCount = 0;
+		bool drawStars = DlaaStarDeferral.StarsDeferred(slot) && DlaaStarSource.TryGet(out instances, out count, out exponent);
+		int bodiesFrame = DlaaStarDeferral.BodiesFrame(slot);
+		bool drawBodies = bodiesFrame >= 0 && DlaaCelestialSource.TryGet(viewport, bodiesFrame, out bodiesSet, out bodiesCount);
+		if (!drawStars && !drawBodies)
 		{
 			return false;
 		}
@@ -317,19 +551,38 @@ public sealed class DlaaStarOverlay : IDisposable
 		renderingInfo.ColorAttachments = &colorAttachment;
 		renderingInfo.DepthAttachment = &depthAttachment;
 		commandBuffer.BeginRendering(in renderingInfo);
-		commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, DlaaStarPipeline.Pipeline);
 		Program.SetViewport(commandBuffer);
-		VkDescriptorSet globalSet = GlobalShaderBindings.DescriptorSet(viewport.ShaderSlot);
-		commandBuffer.BindDescriptorSets(VkPipelineBindPoint.Graphics, DlaaStarPipeline.Layout, 0, new ReadOnlySpan<VkDescriptorSet>(in globalSet), default);
+		VkDescriptorSet globalSet = GlobalShaderBindings.DescriptorSet(slot);
 		DlaaStarPush push = new DlaaStarPush
 		{
 			ViewProjection = TaaCamera.CurrentViewProjection,
-			Observer = new float4(ObserverParsecs(), exponent),
+			Observer = drawStars ? new float4(ObserverParsecs(), exponent) : default,
 			Screen = new float4(_extent.Width, _extent.Height, (float)_extent.Width / (float)_extent.Height, 0f)
 		};
-		commandBuffer.PushConstants(DlaaStarPipeline.Layout, VkShaderStageFlags.VertexBit, ByteSize.Zero, push);
-		commandBuffer.BindVertexBuffer(0, instances);
-		commandBuffer.Draw(10, count, 0, 0);
+		if (drawStars)
+		{
+			commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, DlaaStarPipeline.Pipeline);
+			commandBuffer.BindDescriptorSets(VkPipelineBindPoint.Graphics, DlaaStarPipeline.Layout, 0, new ReadOnlySpan<VkDescriptorSet>(in globalSet), default);
+			commandBuffer.BindVertexBuffer(0, instances);
+			foreach (float2 offset in SampleOffsets)
+			{
+				push.SampleOffset = new float4(offset.X, offset.Y, 0f, 0f);
+				commandBuffer.PushConstants(DlaaStarPipeline.Layout, VkShaderStageFlags.VertexBit, ByteSize.Zero, push);
+				commandBuffer.Draw(10, count, 0, 0);
+			}
+		}
+		if (drawBodies)
+		{
+			commandBuffer.BindPipeline(VkPipelineBindPoint.Graphics, DlaaCelestialPipeline.Pipeline);
+			Span<VkDescriptorSet> bodySets = stackalloc VkDescriptorSet[2] { globalSet, bodiesSet };
+			commandBuffer.BindDescriptorSets(VkPipelineBindPoint.Graphics, DlaaCelestialPipeline.Layout, 0, bodySets, default);
+			foreach (float2 offset in SampleOffsets)
+			{
+				push.SampleOffset = new float4(offset.X, offset.Y, 0f, 0f);
+				commandBuffer.PushConstants(DlaaCelestialPipeline.Layout, VkShaderStageFlags.VertexBit, ByteSize.Zero, push);
+				commandBuffer.Draw(10, bodiesCount, 0, 0);
+			}
+		}
 		commandBuffer.EndRendering();
 		commandBuffer.PipelineBarrier2(_starTarget.ColorImage!, ImageBarrierInfo.Presets.SampledReadC);
 
@@ -340,6 +593,10 @@ public sealed class DlaaStarOverlay : IDisposable
 		AaPasses.BeginCleared(commandBuffer, _sumLdrTarget);
 		_tonemap.Render(commandBuffer, frameIndex, compositeData);
 		AaPasses.EndSampled(commandBuffer, _sumLdrTarget);
+
+		AaPasses.BeginCleared(commandBuffer, _sceneTonemappedTarget);
+		_tonemapScene.Render(commandBuffer, frameIndex, compositeData);
+		AaPasses.EndSampled(commandBuffer, _sceneTonemappedTarget);
 
 		AaPasses.BeginCleared(commandBuffer, deltaTarget);
 		_delta.Render(commandBuffer, frameIndex, AaPasses.PushFor(_extent));
@@ -357,40 +614,72 @@ public sealed class DlaaStarOverlay : IDisposable
 	public void Dispose()
 	{
 		_delta.Dispose();
+		_tonemapScene.Dispose();
 		_tonemap.Dispose();
 		_add.Dispose();
+		_sceneTonemappedTarget.Dispose();
 		_sumLdrTarget.Dispose();
 		_sumTarget.Dispose();
 		_starTarget.Dispose();
 	}
 }
 
-// Decides, per frame, whether the game draws the stars into the main viewport's scene or leaves them for the overlay.
+// Decides, per frame, whether the game draws the stars and the distant-body dots into the main viewport's scene or leaves them for
+// the overlay.
 internal static class DlaaStarDeferral
 {
-	private static readonly bool[] Deferred = new bool[16];
+	private static readonly bool[] Stars = new bool[16];
 
-	public static bool TryDefer(IViewport viewport)
+	// The frame index the game gave its distant-body pass (its instance buffer is per frame), or -1 when not deferred.
+	private static readonly int[] Bodies = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+
+	private static bool CanDefer(IViewport viewport)
 	{
 		int slot = viewport.ShaderSlot;
-		if ((uint)slot >= (uint)Deferred.Length || !TemporalAa.IsSelected || !viewport.IsMain() || !DlaaState.CanDrawStars(slot))
+		return (uint)slot < (uint)Stars.Length && TemporalAa.IsSelected && viewport.IsMain() && DlaaState.CanDrawStars(slot);
+	}
+
+	public static bool TryDeferStars(IViewport viewport)
+	{
+		if (!CanDefer(viewport))
 		{
 			return false;
 		}
-		Deferred[slot] = true;
+		Stars[viewport.ShaderSlot] = true;
 		return true;
+	}
+
+	public static bool TryDeferBodies(IViewport viewport, int frameIndex)
+	{
+		if (!DlaaCelestialPipeline.Ready || !CanDefer(viewport))
+		{
+			return false;
+		}
+		Bodies[viewport.ShaderSlot] = frameIndex;
+		return true;
+	}
+
+	public static bool StarsDeferred(int slot)
+	{
+		return (uint)slot < (uint)Stars.Length && Stars[slot];
+	}
+
+	public static int BodiesFrame(int slot)
+	{
+		return (uint)slot < (uint)Bodies.Length ? Bodies[slot] : -1;
 	}
 
 	public static bool IsDeferred(int slot)
 	{
-		return (uint)slot < (uint)Deferred.Length && Deferred[slot];
+		return StarsDeferred(slot) || BodiesFrame(slot) >= 0;
 	}
 
 	public static void MarkDrawn(int slot)
 	{
-		if ((uint)slot < (uint)Deferred.Length)
+		if ((uint)slot < (uint)Stars.Length)
 		{
-			Deferred[slot] = false;
+			Stars[slot] = false;
+			Bodies[slot] = -1;
 		}
 	}
 }
@@ -401,6 +690,17 @@ internal static class InstancedStarTechniqueRenderPatch
 {
 	private static bool Prefix(IViewport viewport)
 	{
-		return !DlaaStarDeferral.TryDefer(viewport);
+		return !DlaaStarDeferral.TryDeferStars(viewport);
+	}
+}
+
+// The game's distant-body dots (other stars, planets, moons, far vehicles). A few pixels wide or less, so DLAA, FSR and TAA made them
+// flicker. Skipped for the main viewport while the overlay is going to draw them after the resolve.
+[HarmonyPatch(typeof(StaticCelestialDistanceRendering), nameof(StaticCelestialDistanceRendering.Run))]
+internal static class StaticCelestialDistanceRunPatch
+{
+	private static bool Prefix(IViewport inViewport, int inFrameIndex)
+	{
+		return !DlaaStarDeferral.TryDeferBodies(inViewport, inFrameIndex);
 	}
 }
