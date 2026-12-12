@@ -235,6 +235,15 @@ public sealed class DlaaRenderer : IDisposable
 
 	private readonly ScreenspaceRenderer? _combineLdr;
 
+	// What the stars drawn after anti-aliasing add to the final image (DlaaStars.cs). Every final pass adds it. Cleared to zero on
+	// frames where the stars stayed in the scene.
+	private readonly RenderTarget _starDelta;
+
+	private bool _starDeltaZero;
+
+	// The stars drawn after DLSS, FSR or TAA. Null when the overlay could not be built, or for a viewport that is not the main one.
+	private readonly DlaaStarOverlay? _stars;
+
 	// TAA's buffers and final passes. Made the first time TAA runs, so DLAA and FSR users never allocate them.
 	private TaaResolver? _taa;
 
@@ -296,6 +305,7 @@ public sealed class DlaaRenderer : IDisposable
 		_sceneLdrTarget = AaPasses.CreateTarget(renderer, name + " Scene LDR", Extent, VkFormat.R8G8B8A8UNorm);
 		_motionTarget = AaPasses.CreateTarget(renderer, name + " Motion", Extent, VkFormat.R16G16SFloat);
 		_output = RenderImage.CreateColorStorage(renderer, name + " DLAA Output", Extent, VkFormat.R8G8B8A8UNorm);
+		_starDelta = AaPasses.CreateTarget(renderer, name + " Star Delta", Extent, VkFormat.R16G16B16A16SFloat);
 
 		_sceneLdrComposite = AaPasses.CreatePass(renderer, _sceneLdrTarget, compositeShaders, 1, frameCount, pointSampler, compositeRange, false);
 		_sceneLdrComposite.AddImage(offscreenTarget.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
@@ -311,12 +321,14 @@ public sealed class DlaaRenderer : IDisposable
 		_motionPass.AddImage(offscreenDepth.ImageView, VkImageLayout.DepthStencilReadOnlyOptimal);
 		_motionPass.Build();
 
-		_copyFromDlaa = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 1, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+		_copyFromDlaa = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 2, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		_copyFromDlaa.AddImage(_output.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
+		_copyFromDlaa.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		_copyFromDlaa.Build();
 
-		_copyFromLdr = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 1, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+		_copyFromLdr = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 2, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		_copyFromLdr.AddImage(_sceneLdrTarget.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
+		_copyFromLdr.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		_copyFromLdr.Build();
 
 		VkPushConstantRange bodyRange = new VkPushConstantRange
@@ -345,15 +357,32 @@ public sealed class DlaaRenderer : IDisposable
 				_combineLdr = null;
 			}
 		}
+
+		if (_isMain && DlaaStarPipeline.EnsureBuilt(renderer, offscreenDepth.Format))
+		{
+			try
+			{
+				_stars = new DlaaStarOverlay(renderer, name, frameCount, Extent, offscreenTarget.ColorImage.ImageView, _sceneLdrTarget.ColorImage.ImageView, _starDelta, compositeShaders, compositeRange, pointSampler);
+			}
+			catch (Exception ex)
+			{
+				DefaultCategory.Log.Info("[DLAA/FSR/TAA] Star overlay could not be created, stars stay in the scene: " + ex.Message, "DlaaRenderer", "NewAA", 0);
+				_stars = null;
+			}
+		}
 	}
+
+	// True when this renderer will draw the sky stars after anti-aliasing.
+	public bool StarsReady => _stars != null;
 
 	// Final pass with orbit lines: base image (DLSS output or LDR scene), tonemapped lines, line coverage.
 	private ScreenspaceRenderer CreateCombine(Renderer renderer, IRenderPassInfo finalPassInfo, ShaderReference[] combineShaders, int frameCount, VkSampler sampler, VkImageView baseView)
 	{
-		ScreenspaceRenderer combine = AaPasses.CreatePass(renderer, finalPassInfo, combineShaders, 3, frameCount, sampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+		ScreenspaceRenderer combine = AaPasses.CreatePass(renderer, finalPassInfo, combineShaders, 4, frameCount, sampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		combine.AddImage(baseView, VkImageLayout.ShaderReadOnlyOptimal);
 		combine.AddImage(_overlay!.LineColorView, VkImageLayout.ShaderReadOnlyOptimal);
 		combine.AddImage(_overlay.CoverageView, VkImageLayout.ShaderReadOnlyOptimal);
+		combine.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		combine.Build();
 		return combine;
 	}
@@ -423,6 +452,34 @@ public sealed class DlaaRenderer : IDisposable
 				commandBuffer.PipelineBarrier2(_output, ImageBarrierInfo.Presets.SampledReadC);
 			}
 			_firstFrame = false;
+		}
+
+		// The stars, unjittered, after the resolve. Before the orbit lines, which leave the depth in its attachment layout too.
+		bool starsDrawn = false;
+		if (_stars != null && DlaaStarDeferral.IsDeferred(_viewport.ShaderSlot))
+		{
+			using (commandBuffer.TagRegion(Profiler.GpuTag.Stars))
+			{
+				try
+				{
+					starsDrawn = _stars.Draw(commandBuffer, _viewport, frameIndex, compositeData, _starDelta);
+				}
+				catch (Exception ex)
+				{
+					DefaultCategory.Log.Info("[DLAA/FSR/TAA] Star overlay failed: " + ex.Message, "DlaaRenderer", "NewAA", 0);
+				}
+			}
+			DlaaStarDeferral.MarkDrawn(_viewport.ShaderSlot);
+		}
+		if (starsDrawn)
+		{
+			_starDeltaZero = false;
+		}
+		else if (!_starDeltaZero)
+		{
+			AaPasses.BeginCleared(commandBuffer, _starDelta);
+			AaPasses.EndSampled(commandBuffer, _starDelta);
+			_starDeltaZero = true;
 		}
 
 		_linesDrawn = false;
@@ -544,8 +601,9 @@ public sealed class DlaaRenderer : IDisposable
 			try
 			{
 				_taa = new TaaResolver(_renderer, _name, _frameCount, Extent, _linearSampler, _sceneLdrTarget.ColorImage.ImageView, _motionTarget.ColorImage.ImageView, _depthView);
-				_copyFromTaa = AaPasses.CreatePass(_renderer, _finalPassInfo, _copyShaders, 1, _frameCount, _linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+				_copyFromTaa = AaPasses.CreatePass(_renderer, _finalPassInfo, _copyShaders, 2, _frameCount, _linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 				_copyFromTaa.AddImage(_taa.OutputView, VkImageLayout.ShaderReadOnlyOptimal);
+				_copyFromTaa.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 				_copyFromTaa.Build();
 				if (_overlay != null)
 				{
@@ -610,6 +668,8 @@ public sealed class DlaaRenderer : IDisposable
 		_combineLdr?.Dispose();
 		_combineDlaa?.Dispose();
 		_overlay?.Dispose();
+		_stars?.Dispose();
+		_starDelta.Dispose();
 		_bodyPass.Dispose();
 		_copyFromLdr.Dispose();
 		_copyFromDlaa.Dispose();
@@ -695,6 +755,12 @@ internal static class DlaaState
 	public static bool CanDrawLines(int shaderSlot)
 	{
 		return TemporalAa.IsReady && Renderers.TryGetValue(shaderSlot, out DlaaRenderer? dlaa) && dlaa.OverlayReady;
+	}
+
+	// True when this viewport has a renderer that will draw the sky stars after DLSS, FSR or TAA.
+	public static bool CanDrawStars(int shaderSlot)
+	{
+		return TemporalAa.IsReady && Renderers.TryGetValue(shaderSlot, out DlaaRenderer? dlaa) && dlaa.StarsReady;
 	}
 
 	public static bool TryFinal(CommandBuffer commandBuffer, int shaderSlot, int frameIndex)
