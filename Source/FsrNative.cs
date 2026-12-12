@@ -239,7 +239,7 @@ internal static unsafe class FsrApi
 		return Marshal.PtrToStringUTF8((IntPtr)query.VersionName) ?? "FSR";
 	}
 
-	// Records one FSR Native AA frame. Color (R8G8B8A8_UNORM), depth (D32_SFLOAT) and motion (R16G16_SFLOAT, UV units, current to
+	// Records one FSR Native AA frame. Color (R8G8B8A8_UNORM), depth (an R32_SFLOAT color image) and motion (R16G16_SFLOAT, UV units, current to
 	// previous) must be in SHADER_READ_ONLY_OPTIMAL and the output (R8G8B8A8_UNORM storage) in GENERAL. FSR leaves them in those
 	// layouts. jitter is in render pixels, frameTimeMs in milliseconds, fovVertical in radians.
 	public static uint Dispatch(nint context, nint commandBuffer, nint color, nint depth, nint motion, nint output, uint width, uint height,
@@ -250,8 +250,9 @@ internal static unsafe class FsrApi
 			Header = new FfxApiHeader { Type = FsrNative.DispatchUpscale },
 			CommandList = (void*)commandBuffer,
 			Color = FfxApiResource.Image2D(color, FsrNative.SurfaceFormatR8G8B8A8Unorm, width, height, FsrNative.ResourceUsageReadOnly, FsrNative.StatePixelComputeRead),
-			// DEPTHTARGET makes FSR view the image with the depth aspect, as D32_SFLOAT.
-			Depth = FfxApiResource.Image2D(depth, FsrNative.SurfaceFormatR32Float, width, height, FsrNative.ResourceUsageDepthTarget, FsrNative.StatePixelComputeRead),
+			// A color copy of the depth (DlaaRenderer's FSR depth target). FSR views the image it is given with the format it is told,
+			// and it has no depth/stencil format, so the game's D32_SFLOAT_S8_UINT depth image cannot be passed directly.
+			Depth = FfxApiResource.Image2D(depth, FsrNative.SurfaceFormatR32Float, width, height, FsrNative.ResourceUsageReadOnly, FsrNative.StatePixelComputeRead),
 			MotionVectors = FfxApiResource.Image2D(motion, FsrNative.SurfaceFormatR16G16Float, width, height, FsrNative.ResourceUsageReadOnly, FsrNative.StatePixelComputeRead),
 			Output = FfxApiResource.Image2D(output, FsrNative.SurfaceFormatR8G8B8A8Unorm, width, height, FsrNative.ResourceUsageUav, FsrNative.StateUnorderedAccess),
 			// Same convention as DLSS: the sub-pixel offset the projection was moved by, in pixels, +y down.
