@@ -20,6 +20,11 @@
   <Shader Id="DlaaLineVert" Path="Shaders/DlaaLineVert.vert" />
   <Shader Id="DlaaLineFrag" Path="Shaders/DlaaLineFrag.frag" />
   <Shader Id="DlaaLineCombineFrag" Path="Shaders/DlaaLineCombineFrag.frag" />
+  <Shader Id="FsrDepthFrag" Path="Shaders/FsrDepthFrag.frag" />
+  <Shader Id="DlaaStarVert" Path="Shaders/DlaaStarVert.vert" />
+  <Shader Id="DlaaCelestialVert" Path="Shaders/DlaaCelestialVert.vert" />
+  <Shader Id="DlaaStarAddFrag" Path="Shaders/DlaaStarAddFrag.frag" />
+  <Shader Id="DlaaStarDeltaFrag" Path="Shaders/DlaaStarDeltaFrag.frag" />
 
   <Shader Id="SsaaResolveFrag" Path="Shaders/SsaaResolveFrag.frag" />
 

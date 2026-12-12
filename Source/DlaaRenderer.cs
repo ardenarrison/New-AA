@@ -38,7 +38,7 @@ internal static class DlaaRuntime
 {
 	// NGX project ID for New AA (a GUID, as NVIDIA's SDK asks for when no application ID was issued) and the version sent with it.
 	private const string ProjectId = "968cb9ed-5fa2-420d-b5c6-52ce9254da73";
-	private const string EngineVersion = "1.3.0";
+	private const string EngineVersion = "1.4.0";
 
 	private static bool _attempted;
 
@@ -211,7 +211,6 @@ public sealed class DlaaRenderer : IDisposable
 
 	private readonly RenderImage _output;
 
-	// FSR reads depth in SHADER_READ_ONLY_OPTIMAL, so its layout is changed around the FSR call.
 	private readonly RenderImage _depth;
 
 	private readonly VkImage _depthImage;
@@ -236,12 +235,28 @@ public sealed class DlaaRenderer : IDisposable
 
 	private readonly ScreenspaceRenderer? _combineLdr;
 
+	// What the stars drawn after anti-aliasing add to the final image (DlaaStars.cs). Every final pass adds it. Cleared to zero on
+	// frames where the stars stayed in the scene.
+	private readonly RenderTarget _starDelta;
+
+	private bool _starDeltaZero;
+
+	// The stars drawn after DLSS, FSR or TAA. Null when the overlay could not be built, or for a viewport that is not the main one.
+	private readonly DlaaStarOverlay? _stars;
+
 	// TAA's buffers and final passes. Made the first time TAA runs, so DLAA and FSR users never allocate them.
 	private TaaResolver? _taa;
 
 	private ScreenspaceRenderer? _copyFromTaa;
 
 	private ScreenspaceRenderer? _combineTaa;
+
+	// FSR's copy of the depth as an R32_SFLOAT color image (FsrDepthFrag.frag). The game's depth image is D32_SFLOAT_S8_UINT, and FSR
+	// makes its own views of the images it gets with a format it picks from the description, so it must not be given that image.
+	// Made the first time FSR runs.
+	private RenderTarget? _fsrDepth;
+
+	private ScreenspaceRenderer? _fsrDepthPass;
 
 	// The backend that resolved this frame, so the final pass shows its output.
 	private TemporalBackend _frameBackend = TemporalBackend.None;
@@ -290,6 +305,7 @@ public sealed class DlaaRenderer : IDisposable
 		_sceneLdrTarget = AaPasses.CreateTarget(renderer, name + " Scene LDR", Extent, VkFormat.R8G8B8A8UNorm);
 		_motionTarget = AaPasses.CreateTarget(renderer, name + " Motion", Extent, VkFormat.R16G16SFloat);
 		_output = RenderImage.CreateColorStorage(renderer, name + " DLAA Output", Extent, VkFormat.R8G8B8A8UNorm);
+		_starDelta = AaPasses.CreateTarget(renderer, name + " Star Delta", Extent, VkFormat.R16G16B16A16SFloat);
 
 		_sceneLdrComposite = AaPasses.CreatePass(renderer, _sceneLdrTarget, compositeShaders, 1, frameCount, pointSampler, compositeRange, false);
 		_sceneLdrComposite.AddImage(offscreenTarget.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
@@ -305,12 +321,14 @@ public sealed class DlaaRenderer : IDisposable
 		_motionPass.AddImage(offscreenDepth.ImageView, VkImageLayout.DepthStencilReadOnlyOptimal);
 		_motionPass.Build();
 
-		_copyFromDlaa = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 1, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+		_copyFromDlaa = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 2, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		_copyFromDlaa.AddImage(_output.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
+		_copyFromDlaa.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		_copyFromDlaa.Build();
 
-		_copyFromLdr = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 1, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+		_copyFromLdr = AaPasses.CreatePass(renderer, finalPassInfo, copyShaders, 2, frameCount, linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		_copyFromLdr.AddImage(_sceneLdrTarget.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
+		_copyFromLdr.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		_copyFromLdr.Build();
 
 		VkPushConstantRange bodyRange = new VkPushConstantRange
@@ -339,15 +357,34 @@ public sealed class DlaaRenderer : IDisposable
 				_combineLdr = null;
 			}
 		}
+
+		if (_isMain && DlaaStarPipeline.EnsureBuilt(renderer, offscreenDepth.Format))
+		{
+			// The distant-body dots go into the same overlay. Without their pipeline they simply stay in the scene.
+			DlaaCelestialPipeline.EnsureBuilt(renderer, offscreenDepth.Format);
+			try
+			{
+				_stars = new DlaaStarOverlay(renderer, name, frameCount, Extent, offscreenTarget.ColorImage.ImageView, _starDelta, compositeShaders, compositeRange, pointSampler);
+			}
+			catch (Exception ex)
+			{
+				DefaultCategory.Log.Info("[DLAA/FSR/TAA] Star overlay could not be created, stars stay in the scene: " + ex.Message, "DlaaRenderer", "NewAA", 0);
+				_stars = null;
+			}
+		}
 	}
+
+	// True when this renderer will draw the sky stars after anti-aliasing.
+	public bool StarsReady => _stars != null;
 
 	// Final pass with orbit lines: base image (DLSS output or LDR scene), tonemapped lines, line coverage.
 	private ScreenspaceRenderer CreateCombine(Renderer renderer, IRenderPassInfo finalPassInfo, ShaderReference[] combineShaders, int frameCount, VkSampler sampler, VkImageView baseView)
 	{
-		ScreenspaceRenderer combine = AaPasses.CreatePass(renderer, finalPassInfo, combineShaders, 3, frameCount, sampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+		ScreenspaceRenderer combine = AaPasses.CreatePass(renderer, finalPassInfo, combineShaders, 4, frameCount, sampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 		combine.AddImage(baseView, VkImageLayout.ShaderReadOnlyOptimal);
 		combine.AddImage(_overlay!.LineColorView, VkImageLayout.ShaderReadOnlyOptimal);
 		combine.AddImage(_overlay.CoverageView, VkImageLayout.ShaderReadOnlyOptimal);
+		combine.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 		combine.Build();
 		return combine;
 	}
@@ -411,12 +448,40 @@ public sealed class DlaaRenderer : IDisposable
 				// Adapter: the native command buffer handle. If the property name differs in your build, change only this line.
 				VkCommandBuffer nativeCommandBuffer = commandBuffer.Handle;
 				_dlaaFrameOk = backend == TemporalBackend.Fsr
-					? EvaluateFsr(commandBuffer, nativeCommandBuffer, width, height, jitterX, jitterY, reset)
+					? EvaluateFsr(commandBuffer, frameIndex, nativeCommandBuffer, width, height, jitterX, jitterY, reset)
 					: EvaluateDlss(nativeCommandBuffer, width, height, jitterX, jitterY, reset);
 
 				commandBuffer.PipelineBarrier2(_output, ImageBarrierInfo.Presets.SampledReadC);
 			}
 			_firstFrame = false;
+		}
+
+		// The stars, unjittered, after the resolve. Before the orbit lines, which leave the depth in its attachment layout too.
+		bool starsDrawn = false;
+		if (_stars != null && DlaaStarDeferral.IsDeferred(_viewport.ShaderSlot))
+		{
+			using (commandBuffer.TagRegion(Profiler.GpuTag.Stars))
+			{
+				try
+				{
+					starsDrawn = _stars.Draw(commandBuffer, _viewport, frameIndex, compositeData, _starDelta);
+				}
+				catch (Exception ex)
+				{
+					DefaultCategory.Log.Info("[DLAA/FSR/TAA] Star overlay failed: " + ex.Message, "DlaaRenderer", "NewAA", 0);
+				}
+			}
+			DlaaStarDeferral.MarkDrawn(_viewport.ShaderSlot);
+		}
+		if (starsDrawn)
+		{
+			_starDeltaZero = false;
+		}
+		else if (!_starDeltaZero)
+		{
+			AaPasses.BeginCleared(commandBuffer, _starDelta);
+			AaPasses.EndSampled(commandBuffer, _starDelta);
+			_starDeltaZero = true;
 		}
 
 		_linesDrawn = false;
@@ -445,7 +510,7 @@ public sealed class DlaaRenderer : IDisposable
 			? DlaaNative.NewAA_DlaaEvaluate(
 				nativeCommandBuffer,
 				_sceneLdrTarget.ColorImage.Image, _sceneLdrTarget.ColorImage.ImageView, VkFormat.R8G8B8A8UNorm,
-				_depthImage, _depthView, VkFormat.D32SFloat,
+				_depthImage, _depthView, _depth.Format,
 				_motionTarget.ColorImage.Image, _motionTarget.ColorImage.ImageView, VkFormat.R16G16SFloat,
 				_output.Image, _output.ImageView, VkFormat.R8G8B8A8UNorm,
 				(uint)width, (uint)height,
@@ -467,32 +532,50 @@ public sealed class DlaaRenderer : IDisposable
 	}
 
 	// FSR Native AA: AMD's FSR upscaler at a 1.0x ratio, recorded straight into the game's command buffer.
-	private bool EvaluateFsr(CommandBuffer commandBuffer, VkCommandBuffer nativeCommandBuffer, int width, int height, float jitterX, float jitterY, bool reset)
+	private bool EvaluateFsr(CommandBuffer commandBuffer, int frameIndex, VkCommandBuffer nativeCommandBuffer, int width, int height, float jitterX, float jitterY, bool reset)
 	{
 		FsrUpscaler? upscaler = FsrRuntime.Upscaler;
 		if (upscaler == null)
 		{
 			return false;
 		}
+		if (_fsrDepth == null)
+		{
+			try
+			{
+				_fsrDepth = AaPasses.CreateTarget(_renderer, _name + " FSR Depth", Extent, VkFormat.R32SFloat);
+				ShaderReference[] depthShaders = { ModLibrary.Get<ShaderReference>("TaaVert"), ModLibrary.Get<ShaderReference>("FsrDepthFrag") };
+				_fsrDepthPass = AaPasses.CreatePass(_renderer, _fsrDepth, depthShaders, 1, _frameCount, _linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+				_fsrDepthPass.AddImage(_depthView, VkImageLayout.DepthStencilReadOnlyOptimal);
+				_fsrDepthPass.Build();
+			}
+			catch (Exception ex)
+			{
+				DisposeFsrDepth();
+				FsrRuntime.Disable("The depth copy for FSR could not be set up: " + ex.Message + ".");
+				return false;
+			}
+		}
 		uint createResult = upscaler.EnsureContext((uint)width, (uint)height);
 		uint dispatchResult = uint.MaxValue;
 		if (createResult == FsrNative.ReturnOk)
 		{
-			// The motion passes sampled depth in DEPTH_STENCIL_READ_ONLY_OPTIMAL. FSR expects every input in SHADER_READ_ONLY_OPTIMAL
-			// (its views use the depth aspect) and leaves it there, so the layout goes back afterwards.
-			commandBuffer.PipelineBarrier2(_depth, ImageBarrierInfo.Presets.SampledReadC);
+			// FSR reads every input in SHADER_READ_ONLY_OPTIMAL, which is where EndSampled leaves the copy. The game's depth image stays
+			// in its sampled depth layout, untouched by FSR.
+			AaPasses.BeginCleared(commandBuffer, _fsrDepth);
+			_fsrDepthPass!.Render(commandBuffer, frameIndex, AaPasses.PushFor(Extent));
+			AaPasses.EndSampled(commandBuffer, _fsrDepth);
 			FsrRuntime.CameraPlanes(Program.GetMainCamera(), out float near, out float far, out float fov);
 			dispatchResult = upscaler.Dispatch(
 				nativeCommandBuffer.VkHandle,
 				_sceneLdrTarget.ColorImage.Image.VkHandle,
-				_depthImage.VkHandle,
+				_fsrDepth.ColorImage.Image.VkHandle,
 				_motionTarget.ColorImage.Image.VkHandle,
 				_output.Image.VkHandle,
 				(uint)width, (uint)height,
 				jitterX, jitterY,
 				reset,
 				near, far, fov);
-			commandBuffer.PipelineBarrier2(_depth, ImageBarrierInfo.Presets.DepthSampledReadC);
 		}
 		bool ok = createResult == FsrNative.ReturnOk && dispatchResult == FsrNative.ReturnOk;
 
@@ -520,8 +603,9 @@ public sealed class DlaaRenderer : IDisposable
 			try
 			{
 				_taa = new TaaResolver(_renderer, _name, _frameCount, Extent, _linearSampler, _sceneLdrTarget.ColorImage.ImageView, _motionTarget.ColorImage.ImageView, _depthView);
-				_copyFromTaa = AaPasses.CreatePass(_renderer, _finalPassInfo, _copyShaders, 1, _frameCount, _linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
+				_copyFromTaa = AaPasses.CreatePass(_renderer, _finalPassInfo, _copyShaders, 2, _frameCount, _linearSampler, AaPasses.PushRange(VkShaderStageFlags.FragmentBit), true);
 				_copyFromTaa.AddImage(_taa.OutputView, VkImageLayout.ShaderReadOnlyOptimal);
+				_copyFromTaa.AddImage(_starDelta.ColorImage.ImageView, VkImageLayout.ShaderReadOnlyOptimal);
 				_copyFromTaa.Build();
 				if (_overlay != null)
 				{
@@ -538,6 +622,14 @@ public sealed class DlaaRenderer : IDisposable
 		}
 		_taa.Resolve(commandBuffer, frameIndex, jitterX, jitterY, reset);
 		return true;
+	}
+
+	private void DisposeFsrDepth()
+	{
+		_fsrDepthPass?.Dispose();
+		_fsrDepth?.Dispose();
+		_fsrDepthPass = null;
+		_fsrDepth = null;
 	}
 
 	private void DisposeTaa()
@@ -573,10 +665,13 @@ public sealed class DlaaRenderer : IDisposable
 
 	public void Dispose()
 	{
+		DisposeFsrDepth();
 		DisposeTaa();
 		_combineLdr?.Dispose();
 		_combineDlaa?.Dispose();
 		_overlay?.Dispose();
+		_stars?.Dispose();
+		_starDelta.Dispose();
 		_bodyPass.Dispose();
 		_copyFromLdr.Dispose();
 		_copyFromDlaa.Dispose();
@@ -662,6 +757,12 @@ internal static class DlaaState
 	public static bool CanDrawLines(int shaderSlot)
 	{
 		return TemporalAa.IsReady && Renderers.TryGetValue(shaderSlot, out DlaaRenderer? dlaa) && dlaa.OverlayReady;
+	}
+
+	// True when this viewport has a renderer that will draw the sky stars after DLSS, FSR or TAA.
+	public static bool CanDrawStars(int shaderSlot)
+	{
+		return TemporalAa.IsReady && Renderers.TryGetValue(shaderSlot, out DlaaRenderer? dlaa) && dlaa.StarsReady;
 	}
 
 	public static bool TryFinal(CommandBuffer commandBuffer, int shaderSlot, int frameIndex)
